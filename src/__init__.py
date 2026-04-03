@@ -1,0 +1,1 @@
+"""Consumer trend analyzer package."""
