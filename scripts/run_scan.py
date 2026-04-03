@@ -13,6 +13,9 @@ if str(ROOT) not in sys.path:
 
 from src.data.repository import KeywordRepository  # noqa: E402
 
+def _sanitize_token(value: str) -> str:
+    return value.strip().strip(" \t\r\n.,;:!?")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run scanner and ingest results into SQLite")
@@ -21,9 +24,16 @@ def main() -> None:
     parser.add_argument("--scan-date", type=str, default="", help="Override scan date for ingestion (YYYY-MM-DD)")
     args = parser.parse_args()
 
-    cmd = [sys.executable, "keyword_scanner.py", "--category", args.category]
+    normalized_category = _sanitize_token(args.category).lower()
+    normalized_seeds = args.seeds
     if args.seeds:
-        cmd.extend(["--seeds", args.seeds])
+        normalized_seed_list = [_sanitize_token(item) for item in args.seeds.split(",")]
+        normalized_seed_list = [item for item in normalized_seed_list if item]
+        normalized_seeds = ",".join(normalized_seed_list)
+
+    cmd = [sys.executable, "keyword_scanner.py", "--category", normalized_category]
+    if normalized_seeds:
+        cmd.extend(["--seeds", normalized_seeds])
 
     print(f"Running scanner: {' '.join(cmd)}")
     result = subprocess.run(cmd, cwd=ROOT, check=False)

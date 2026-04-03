@@ -2,3 +2,4 @@ pandas
 pytrends
 streamlit
 plotly
+urllib3<2

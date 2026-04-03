@@ -27,6 +27,7 @@ Output:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
@@ -34,9 +35,11 @@ import time
 from datetime import date
 
 import pandas as pd
+from urllib3.util.retry import Retry
 
 try:
     from pytrends.request import TrendReq
+    from pytrends.exceptions import ResponseError, TooManyRequestsError
 except ImportError:
     print("ERROR: pytrends not installed. Run: pip install pytrends")
     print("Note: pytrends was archived April 2025 but still installs and may work.")
@@ -46,6 +49,10 @@ except ImportError:
 
 OUTPUT_DIR = "output"
 RATE_LIMIT_SLEEP = 2.0
+RETRY_COMPAT_PATCH_APPLIED = False
+PYTRENDS_RETRIES = 0
+PYTRENDS_BACKOFF_FACTOR = 0.0
+SCAN_RATE_LIMITED = False
 
 CATEGORIES = {
     "all": 0,
@@ -70,13 +77,34 @@ CATEGORIES = {
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
+def _ensure_retry_compatibility() -> None:
+    global RETRY_COMPAT_PATCH_APPLIED
+    if RETRY_COMPAT_PATCH_APPLIED:
+        return
+
+    params = inspect.signature(Retry.__init__).parameters
+    if "method_whitelist" in params:
+        return
+
+    original_init = Retry.__init__
+
+    def patched_init(self, *args, method_whitelist=None, **kwargs):  # type: ignore[no-untyped-def]
+        if method_whitelist is not None and "allowed_methods" not in kwargs:
+            kwargs["allowed_methods"] = method_whitelist
+        return original_init(self, *args, **kwargs)
+
+    Retry.__init__ = patched_init  # type: ignore[assignment]
+    RETRY_COMPAT_PATCH_APPLIED = True
+
+
 def init_pytrends() -> TrendReq:
+    _ensure_retry_compatibility()
     return TrendReq(
         hl="en-US",
         tz=360,
         timeout=(10, 25),
-        retries=3,
-        backoff_factor=1.0,
+        retries=PYTRENDS_RETRIES,
+        backoff_factor=PYTRENDS_BACKOFF_FACTOR,
     )
 
 
@@ -89,6 +117,9 @@ def get_trending_searches(pytrends: TrendReq) -> pd.DataFrame:
         trending["scan_date"] = date.today().isoformat()
         print(f"  Found {len(trending)} trending searches")
         return trending
+    except ResponseError as exc:
+        print("  Info: Daily trending endpoint unavailable. Continuing without trending_searches.")
+        return pd.DataFrame(columns=["keyword", "source", "scan_date"])
     except Exception as exc:  # noqa: BLE001
         print(f"  Warning: Trending searches failed: {exc}")
         return pd.DataFrame(columns=["keyword", "source", "scan_date"])
@@ -104,10 +135,15 @@ def _normalize_growth_value(value: object) -> int:
 
 
 def get_breakout_queries(pytrends: TrendReq, seed_keywords: list[str], category: int = 0) -> pd.DataFrame:
+    global SCAN_RATE_LIMITED
     print(f"\n[2/4] Scanning breakout queries for {len(seed_keywords)} seeds...")
     all_rising: list[pd.DataFrame] = []
+    logged_error = False
 
     for kw in seed_keywords:
+        if SCAN_RATE_LIMITED:
+            print("  Info: Rate limit active, skipping remaining breakout seeds.")
+            break
         print(f"  Scanning: {kw}")
         try:
             pytrends.build_payload([kw], cat=category, timeframe="today 12-m", geo="US")
@@ -128,28 +164,39 @@ def get_breakout_queries(pytrends: TrendReq, seed_keywords: list[str], category:
             else:
                 print("    No rising queries found")
 
-            related_topics = pytrends.related_topics()
-            if kw in related_topics and related_topics[kw]["rising"] is not None:
-                topics_df = related_topics[kw]["rising"].copy()
-                if "topic_title" in topics_df.columns:
-                    topic_entries = []
-                    for _, row in topics_df.iterrows():
-                        value_num = _normalize_growth_value(row.get("value", 0))
-                        topic_entries.append(
-                            {
-                                "query": f"[TOPIC] {row.get('topic_title', 'unknown')}",
-                                "value": row.get("value", 0),
-                                "value_num": value_num,
-                                "seed_keyword": kw,
-                                "type": "BREAKOUT" if value_num >= 5000 else "rising_topic",
-                                "scan_date": date.today().isoformat(),
-                            }
-                        )
-                    if topic_entries:
-                        all_rising.append(pd.DataFrame(topic_entries))
+            try:
+                related_topics = pytrends.related_topics()
+                if kw in related_topics and related_topics[kw]["rising"] is not None:
+                    topics_df = related_topics[kw]["rising"].copy()
+                    if "topic_title" in topics_df.columns:
+                        topic_entries = []
+                        for _, row in topics_df.iterrows():
+                            value_num = _normalize_growth_value(row.get("value", 0))
+                            topic_entries.append(
+                                {
+                                    "query": f"[TOPIC] {row.get('topic_title', 'unknown')}",
+                                    "value": row.get("value", 0),
+                                    "value_num": value_num,
+                                    "seed_keyword": kw,
+                                    "type": "BREAKOUT" if value_num >= 5000 else "rising_topic",
+                                    "scan_date": date.today().isoformat(),
+                                }
+                            )
+                        if topic_entries:
+                            all_rising.append(pd.DataFrame(topic_entries))
+            except Exception as topic_exc:  # noqa: BLE001
+                if isinstance(topic_exc, IndexError):
+                    print(f"    Info: related topics unavailable for '{kw}', continuing.")
+                else:
+                    print(f"    Warning: related topics skipped for '{kw}': {topic_exc}")
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, TooManyRequestsError):
+                SCAN_RATE_LIMITED = True
+            if not logged_error:
+                logged_error = True
             print(f"    Warning: Error scanning '{kw}': {exc}")
-            time.sleep(5)
+            if not SCAN_RATE_LIMITED:
+                time.sleep(5)
 
     if all_rising:
         return pd.concat(all_rising, ignore_index=True)
@@ -157,10 +204,14 @@ def get_breakout_queries(pytrends: TrendReq, seed_keywords: list[str], category:
 
 
 def compare_seeds_interest(pytrends: TrendReq, seed_keywords: list[str], category: int = 0) -> pd.DataFrame:
+    global SCAN_RATE_LIMITED
     print("\n[3/4] Comparing seed keyword interest over time...")
     all_data = []
 
     for idx in range(0, len(seed_keywords), 5):
+        if SCAN_RATE_LIMITED:
+            print("  Info: Rate limit active, skipping seed comparison stage.")
+            break
         batch = seed_keywords[idx : idx + 5]
         print(f"  Comparing batch: {batch}")
         try:
@@ -180,8 +231,11 @@ def compare_seeds_interest(pytrends: TrendReq, seed_keywords: list[str], categor
                         trend = "up" if recent > avg else "down_or_flat"
                         print(f"    {col}: avg={avg:.0f}, recent={recent:.0f} ({trend})")
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, TooManyRequestsError):
+                SCAN_RATE_LIMITED = True
             print(f"    Warning: Error: {exc}")
-            time.sleep(5)
+            if not SCAN_RATE_LIMITED:
+                time.sleep(5)
 
     if all_data:
         combined = pd.concat(all_data, axis=1)
@@ -191,10 +245,15 @@ def compare_seeds_interest(pytrends: TrendReq, seed_keywords: list[str], categor
 
 
 def get_regional_opportunities(pytrends: TrendReq, seed_keywords: list[str], category: int = 0) -> pd.DataFrame:
+    global SCAN_RATE_LIMITED
     print("\n[4/4] Scanning regional opportunities...")
     all_regional = []
+    logged_error = False
 
     for kw in seed_keywords[:5]:
+        if SCAN_RATE_LIMITED:
+            print("  Info: Rate limit active, skipping regional stage.")
+            break
         print(f"  Regional data for: {kw}")
         try:
             pytrends.build_payload([kw], cat=category, timeframe="today 12-m", geo="US")
@@ -215,8 +274,13 @@ def get_regional_opportunities(pytrends: TrendReq, seed_keywords: list[str], cat
                 regions = ", ".join(top3["geoName"].tolist()) if "geoName" in top3.columns else "N/A"
                 print(f"    Top regions: {regions}")
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, TooManyRequestsError):
+                SCAN_RATE_LIMITED = True
+            if not logged_error:
+                logged_error = True
             print(f"    Warning: Error: {exc}")
-            time.sleep(5)
+            if not SCAN_RATE_LIMITED:
+                time.sleep(5)
 
     if all_regional:
         return pd.concat(all_regional, ignore_index=True)
@@ -288,6 +352,8 @@ def find_consistent_risers(log_path: str | None = None) -> None:
 
 
 def main() -> None:
+    global SCAN_RATE_LIMITED
+    SCAN_RATE_LIMITED = False
     parser = argparse.ArgumentParser(description="Niche Keyword Scanner")
     parser.add_argument(
         "--seeds",
@@ -368,6 +434,9 @@ def main() -> None:
         print(f"  Saved: {path}")
 
     append_to_scan_log(trending_df, breakout_df)
+    if SCAN_RATE_LIMITED:
+        print("  Info: Google Trends rate-limited this run (HTTP 429).")
+        print("  Info: Retry later or with fewer seeds to improve success odds.")
 
     print("\n" + "=" * 60)
     print("  SCAN COMPLETE")

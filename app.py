@@ -2,128 +2,121 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from src.data.repository import KeywordRepository
+from src.data.social_trend_radar import (
+    append_history,
+    aggregate_for_window,
+    fetch_all_platforms,
+    latest_snapshot,
+    load_history,
+)
 
 
-st.set_page_config(page_title="Consumer Trend Analyzer", layout="wide")
-st.title("Consumer Trend Analyzer")
-st.caption("Free-first niche keyword research dashboard")
+st.set_page_config(page_title="Social Trend Radar", layout="wide")
+st.title("Social Trend Radar")
+st.caption("Top trends from Instagram, TikTok, and X to decide what to build next")
 
-repo = KeywordRepository(Path("data") / "keyword_research.db")
-latest_scan = repo.get_latest_scan_date()
+history_path = Path("data") / "social_trends_history.csv"
 
-if latest_scan is None:
-    st.warning("No ingested scan data yet. Run `python scripts/run_scan.py` first.")
+with st.sidebar:
+    st.header("Controls")
+    timeframe = st.selectbox("Timeframe", ["Today", "Week", "Month"], index=0)
+    top_n = st.slider("Top N", min_value=10, max_value=100, value=30, step=5)
+    if st.button("Fetch Latest Trends", use_container_width=True):
+        with st.spinner("Fetching latest trends from IG/TikTok/X..."):
+            snapshot_df = fetch_all_platforms(limit_per_platform=top_n)
+            append_history(snapshot_df, path=history_path)
+        st.success("Latest snapshot saved.")
+        st.rerun()
 
-page = st.sidebar.selectbox("Page", ["Overview", "Breakouts", "Regional", "Patterns"])
-summary = repo.get_scan_summary(limit=26)
+history = load_history(path=history_path)
 
+if history.empty:
+    st.warning("No social trend history yet. Click `Fetch Latest Trends` in the sidebar.")
+    st.stop()
 
-def show_overview() -> None:
-    st.subheader("Overview")
-    if summary.empty:
-        st.info("No scan summaries yet.")
-        return
+latest = latest_snapshot(history)
+latest_date = latest["snapshot_date"].max() if not latest.empty else None
 
-    latest = summary.iloc[0]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Latest Scan Date", latest["scan_date"])
-    c2.metric("Breakout Queries", int(latest["breakout_count"]))
-    c3.metric("Trending Terms", int(latest["trending_count"]))
-
-    chart_df = summary.sort_values("scan_date")
-    fig = px.line(chart_df, x="scan_date", y=["breakout_count", "rising_count"], markers=True)
-    fig.update_layout(legend_title_text="Signal Type", xaxis_title="Scan Date", yaxis_title="Count")
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.dataframe(summary, use_container_width=True, hide_index=True)
-
-
-def show_breakouts() -> None:
-    st.subheader("Breakout Terms")
-    if latest_scan is None:
-        return
-
-    only_breakout = st.toggle("Only BREAKOUT terms", value=True)
-    rows = repo.get_breakouts(scan_date=latest_scan, only_breakout=only_breakout)
-    if rows.empty:
-        st.info("No breakout records for selected filters.")
-        return
-
-    seeds = sorted([seed for seed in rows["seed_keyword"].dropna().unique().tolist() if seed and seed != "nan"])
-    seed = st.selectbox("Seed filter", ["All"] + seeds)
-    if seed != "All":
-        rows = rows[rows["seed_keyword"] == seed]
-
-    rows = rows.sort_values(["value_num", "query"], ascending=[False, True])
-    st.dataframe(rows, use_container_width=True, hide_index=True)
-
-    topn = st.slider("Top terms in chart", min_value=5, max_value=30, value=15, step=1)
-    chart_df = rows.head(topn).copy()
-    fig = px.bar(chart_df, x="value_num", y="query", color="type", orientation="h")
-    fig.update_layout(xaxis_title="Growth score", yaxis_title="Query")
-    st.plotly_chart(fig, use_container_width=True)
-
-
-def show_regional() -> None:
-    st.subheader("Regional Opportunities")
-    if latest_scan is None:
-        return
-
-    rows = repo.get_regional(scan_date=latest_scan)
-    if rows.empty:
-        st.info("No regional data found for latest scan.")
-        return
-
-    keywords = sorted(rows["keyword"].dropna().unique().tolist())
-    selected_keyword = st.selectbox("Keyword", keywords)
-    filtered = rows[rows["keyword"] == selected_keyword].sort_values("interest", ascending=False)
-
-    st.dataframe(filtered, use_container_width=True, hide_index=True)
-    fig = px.bar(filtered.head(20), x="interest", y="region", orientation="h")
-    fig.update_layout(xaxis_title="Interest", yaxis_title="Region")
-    st.plotly_chart(fig, use_container_width=True)
-
-
-def show_patterns() -> None:
-    st.subheader("Consistent Risers")
-    min_weeks = st.slider("Minimum weeks seen", min_value=2, max_value=8, value=2, step=1)
-    rows = repo.get_consistent_risers(min_weeks=min_weeks)
-    if rows.empty:
-        st.info("No recurring risers yet. Run weekly scans over multiple weeks.")
-        return
-
-    st.dataframe(rows, use_container_width=True, hide_index=True)
-
-    chart_df = rows.sort_values("weeks_seen", ascending=False).head(25)
-    fig = px.scatter(
-        chart_df,
-        x="avg_growth",
-        y="weeks_seen",
-        size="breakout_hits",
-        hover_name="keyword",
-        title="Consistency vs Growth",
-    )
-    fig.update_layout(xaxis_title="Average growth", yaxis_title="Weeks seen")
-    st.plotly_chart(fig, use_container_width=True)
-
-    snapshot = repo.get_latest_snapshot()
-    st.markdown("#### Latest Opportunity Snapshot")
-    if snapshot.empty:
-        st.caption("No scored snapshot yet. Run `python scripts/build_weekly_snapshot.py`.")
-    else:
-        st.dataframe(snapshot.sort_values("opportunity_score", ascending=False), use_container_width=True, hide_index=True)
-
-
-if page == "Overview":
-    show_overview()
-elif page == "Breakouts":
-    show_breakouts()
-elif page == "Regional":
-    show_regional()
+if timeframe == "Today":
+    scoped = latest.copy()
+elif timeframe == "Week":
+    scoped = aggregate_for_window(history, days=7)
 else:
-    show_patterns()
+    scoped = aggregate_for_window(history, days=30)
+
+if scoped.empty:
+    st.info("No data for selected timeframe.")
+    st.stop()
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Latest Snapshot Date", str(latest_date))
+c2.metric("Platforms", int(scoped["platform"].nunique()))
+c3.metric("Unique Trends", int(scoped["trend"].nunique()))
+c4.metric("Rows", int(len(scoped)))
+
+st.markdown("### Cross-Platform Leaderboard")
+if timeframe == "Today":
+    leaderboard = scoped.sort_values(["rank", "score"], ascending=[True, False]).head(top_n)
+    leaderboard_view = leaderboard[
+        ["platform", "trend", "rank", "score", "support_metric", "support_metric_label", "source_url"]
+    ]
+else:
+    leaderboard = scoped.sort_values(
+        ["days_seen", "avg_rank", "peak_score"],
+        ascending=[False, True, False],
+    ).head(top_n)
+    leaderboard_view = leaderboard[
+        ["platform", "trend", "days_seen", "avg_rank", "best_rank", "peak_score", "source_url"]
+    ]
+st.dataframe(leaderboard_view, use_container_width=True, hide_index=True)
+
+tabs = st.tabs(["Instagram", "TikTok", "X"])
+for platform, tab in zip(["Instagram", "TikTok", "X"], tabs):
+    with tab:
+        platform_df = scoped[scoped["platform"] == platform].copy()
+        if platform_df.empty:
+            st.info(f"No {platform} data for this timeframe.")
+            continue
+
+        if timeframe == "Today":
+            platform_df = platform_df.sort_values(["rank", "score"], ascending=[True, False]).head(top_n)
+            st.dataframe(
+                platform_df[
+                    ["trend", "rank", "score", "support_metric", "support_metric_label", "source_url"]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+            chart_df = platform_df.head(min(top_n, 20))
+            fig = px.bar(chart_df, x="score", y="trend", orientation="h", title=f"{platform} Top Trends ({timeframe})")
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            platform_df = platform_df.sort_values(
+                ["days_seen", "avg_rank", "peak_score"],
+                ascending=[False, True, False],
+            ).head(top_n)
+            st.dataframe(
+                platform_df[
+                    ["trend", "days_seen", "avg_rank", "best_rank", "avg_score", "peak_score", "source_url"]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+            chart_df = platform_df.head(min(top_n, 20))
+            fig = px.bar(
+                chart_df,
+                x="days_seen",
+                y="trend",
+                orientation="h",
+                title=f"{platform} Most Persistent Trends ({timeframe})",
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+st.markdown("### Build Decision Shortcut")
+st.caption(
+    "Pick trends that are top-ranked today and also persist in week/month views. "
+    "That balance usually gives better odds than chasing one-off spikes."
+)

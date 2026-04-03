@@ -1,14 +1,14 @@
 # Consumer Trend Analyzer
 
-Free-first niche keyword research system with a weekly workflow and a Streamlit dashboard.
+Social-first trend dashboard for Instagram, TikTok, and X with today/week/month views.
 
 ## Why This Exists
 
-This project follows a professional sequence:
+This project helps you:
 
-1. Collect demand signals.
-2. Validate trend quality and repeatability.
-3. Pick channel after niche validation.
+1. See what is trending right now across IG/TT/X.
+2. Compare short-term spikes vs. trends that persist over week/month windows.
+3. Decide what to build based on live market attention.
 
 ## Quickstart
 
@@ -18,49 +18,42 @@ This project follows a professional sequence:
 pip install -r requirements.txt
 ```
 
-2. Run a scan:
+2. Fetch social trend snapshot:
 
 ```bash
-python keyword_scanner.py --seeds "how to fix,best tool for,alternative to"
+python scripts/fetch_social_trends.py --limit 50
 ```
 
-3. Build weekly snapshot metrics:
+3. Launch the dashboard:
 
 ```bash
-python scripts/build_weekly_snapshot.py
+python scripts/run_dashboard.py
 ```
 
-4. Launch the dashboard:
+4. Use sidebar controls:
 
 ```bash
-streamlit run app.py
+# Timeframe: Today / Week / Month
+# Fetch Latest Trends button for fresh data
 ```
 
-## Core Commands
+## Core Commands (Social Radar)
 
 ```bash
-python keyword_scanner.py
-python keyword_scanner.py --seeds "kw1,kw2,kw3"
-python keyword_scanner.py --category health
-python keyword_scanner.py --patterns
-python scripts/run_scan.py --seeds "kw1,kw2" --category technology
-python scripts/build_weekly_snapshot.py
+python scripts/fetch_social_trends.py --limit 50
+python scripts/run_dashboard.py
+python -m streamlit run app.py
 ```
 
 ## Documentation
 
-- [Pro workflow](docs/pro-keyword-research-workflow.md)
-- [Data sources for v1](docs/data-sources-v1.md)
 - [Weekly operations](docs/weekly-operations.md)
-- [Scanner runbook](docs/keyword-scanner-runbook.md)
+- [Data sources for v1](docs/data-sources-v1.md)
 
 ## Project Layout
 
-- `keyword_scanner.py`: Google Trends scan and CSV output generation.
-- `scripts/run_scan.py`: Scanner runner + ingestion into SQLite.
-- `scripts/build_weekly_snapshot.py`: Pattern detection and opportunity scoring.
-- `app.py`: Streamlit dashboard.
-- `src/data/repository.py`: Storage and ingestion layer.
-- `src/scoring/opportunity_score.py`: Opportunity scoring logic.
-- `data/keyword_research.db`: SQLite database (created automatically).
-- `output/`: CSV outputs from scans and snapshots.
+- `app.py`: IG/TT/X social trend dashboard.
+- `scripts/fetch_social_trends.py`: fetch and persist snapshot history.
+- `scripts/run_dashboard.py`: dashboard launcher.
+- `src/data/social_trend_radar.py`: social data collectors + aggregations.
+- `data/social_trends_history.csv`: rolling trend history.
