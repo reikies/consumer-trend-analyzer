@@ -134,10 +134,12 @@ class KeywordRepository:
         if "type" not in df.columns:
             df["type"] = "rising"
 
+        seed_values = df["seed_keyword"].apply(lambda value: None if pd.isna(value) else str(value))
+
         rows = pd.DataFrame(
             {
                 "scan_date": scan_date,
-                "seed_keyword": df["seed_keyword"].astype(str),
+                "seed_keyword": seed_values,
                 "query": df["query"].astype(str),
                 "value_raw": df.get("value", df["value_num"]).astype(str),
                 "value_num": pd.to_numeric(df["value_num"], errors="coerce").fillna(0).astype(int),
